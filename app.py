@@ -34,7 +34,6 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# 세션 상태 초기화 (초기 화면은 세계지도 뷰)
 if "scanned" not in st.session_state:
     st.session_state.scanned = False
 if "records" not in st.session_state:
@@ -50,7 +49,6 @@ st.caption("Transforming Open Biodiversity Data (GBIF) into Interactive Radar Ma
 with st.sidebar:
     st.header("🔍 Search & Filter")
     
-    # 주요 동물 프리셋 + 직접 입력 지원
     preset = st.selectbox(
         "Quick Species Preset",
         [
@@ -68,18 +66,18 @@ with st.sidebar:
         st.text_input("Target Scientific Name", value=species_name, disabled=True)
 
     region_map = {
+        "Global (All Regions)": "ALL",
         "Himalayas / India (IN)": "IN",
         "Himalayas / Nepal (NP)": "NP",
         "China / Tibetan Plateau (CN)": "CN",
         "United States (US)": "US",
         "South Korea (KR)": "KR",
-        "Global (All Regions)": "ALL"
     }
     region_label = st.selectbox("Target Region", list(region_map.keys()), index=0)
     country_code = region_map[region_label]
 
     timeframe = st.selectbox("Timeframe", ["Last 30 Days", "Last 90 Days", "Last 1 Year"], index=0)
-    max_records = st.slider("Max Sighting Logs", 5, 20, 12)
+    max_records = st.slider("Max Sighting Logs", 5, 20, 15)
 
     st.divider()
     groq_api_key = st.text_input("Groq API Key (Optional)", type="password", help="Leave blank to use built-in smart fallback analysis")
@@ -95,34 +93,55 @@ if reset_clicked:
     st.session_state.records = []
     st.rerun()
 
-# 4. GBIF Open API 조회 함수
+# 4. GBIF Open API 조회 함수 (학명 -> 공식 taxonKey 자동 매칭 후 검색)
 @st.cache_data(ttl=600)
 def fetch_gbif_data(scientific_name, country, limit):
-    url = "https://api.gbif.org/v1/occurrence/search"
-    params = {
-        "scientificName": scientific_name,
-        "hasCoordinate": "true",
-        "limit": limit,
-    }
-    if country != "ALL":
-        params["country"] = country
-
     try:
+        # Step 1: GBIF 공식 taxonKey 조회
+        match_res = requests.get(
+            "https://api.gbif.org/v1/species/match",
+            params={"name": scientific_name},
+            timeout=10
+        ).json()
+        taxon_key = match_res.get("usageKey")
+
+        # Step 2: occurrence 검색
+        url = "https://api.gbif.org/v1/occurrence/search"
+        params = {
+            "hasCoordinate": "true",
+            "hasGeospatialIssue": "false",
+            "limit": limit,
+        }
+        if taxon_key:
+            params["taxonKey"] = taxon_key
+        else:
+            params["q"] = scientific_name
+
+        if country != "ALL":
+            params["country"] = country
+
         res = requests.get(url, params=params, timeout=10)
         res.raise_for_status()
         results = res.json().get("results", [])
+
+        # 특정 국가 결과가 0개면 자동으로 전 세계(Global) 범위로 재검색
+        if not results and country != "ALL":
+            params.pop("country", None)
+            res = requests.get(url, params=params, timeout=10)
+            results = res.json().get("results", [])
+
         cleaned = []
         for r in results:
-            if r.get("decimalLatitude") and r.get("decimalLongitude"):
+            if r.get("decimalLatitude") is not None and r.get("decimalLongitude") is not None:
                 cleaned.append({
-                    "species": r.get("species", scientific_name),
+                    "species": r.get("species") or scientific_name,
                     "lat": round(r.get("decimalLatitude"), 4),
                     "lon": round(r.get("decimalLongitude"), 4),
                     "elevation": r.get("elevation"),
-                    "date": (r.get("eventDate") or "Recent")[:10],
+                    "date": (r.get("eventDate") or "Verified Record")[:10],
                     "basis": r.get("basisOfRecord", "HUMAN_OBSERVATION").replace("_", " ").title(),
-                    "country": r.get("country", country),
-                    "locality": r.get("locality") or r.get("stateProvince") or "Protected Mountain Zone"
+                    "country": r.get("country", "Global"),
+                    "locality": r.get("locality") or r.get("stateProvince") or r.get("country") or "Protected Habitat"
                 })
         return cleaned
     except Exception:
@@ -136,7 +155,6 @@ def get_field_briefing(api_key, species, region, records):
     else:
         elev_str = "3,500m – 4,200m (Habitat Est.)" if "uncia" in species.lower() else "Data unavailable"
 
-    # 정교한 도메인 맞춤형 Fallback 데이터
     if "uncia" in species.lower():
         fallback = {
             "optimal_elevation": elev_str,
@@ -196,9 +214,13 @@ if scan_clicked:
 
 # 6. 메인 레이아웃 렌더링
 if not st.session_state.scanned:
-    # [상태 1: 초기 화면] 중앙에 세계지도 표시
     st.info("👈 Select a target species and region on the left panel, then click **🚀 Scan Radar** to zoom into live wildlife hotspots.")
-    world_map = folium.Map(location=[25.0, 15.0], zoom_start=2, tiles="CartoDB dark_matter")
+    world_map = folium.Map(
+        location=[25.0, 15.0],
+        zoom_start=2,
+        tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+        attr="CartoDB Dark Matter"
+    )
     st_folium(world_map, use_container_width=True, height=560)
 
 else:
@@ -206,23 +228,26 @@ else:
     params = st.session_state.search_params
 
     if not records:
-        st.warning(f"No recent sightings found for **{params['species']}** in **{params['region']}**. Try selecting 'Global (All Regions)' or another preset.")
+        st.warning(f"No sightings returned from GBIF for **{params['species']}**. Please check network or try another species.")
     else:
-        # [상태 2: 검색 후 화면] 해당 지역으로 자동 줌인 + 레이더 마커 + 상세 브리핑 패널
         col_map, col_brief = st.columns([1.45, 1])
 
         with col_map:
             st.subheader(f"🗺️ Radar Map: {params['species']}")
             st.caption("Click any pulsing green marker to inspect coordinates, elevation, and verification source.")
 
-            # 검색된 좌표들의 중심으로 자동 줌인
             avg_lat = sum(r["lat"] for r in records) / len(records)
             avg_lon = sum(r["lon"] for r in records) / len(records)
-            zoom_level = 3 if country_code == "ALL" else 6
+            zoom_level = 4 if country_code == "ALL" else 6
 
-            m = folium.Map(location=[avg_lat, avg_lon], zoom_start=zoom_level, tiles="CartoDB dark_matter")
+            m = folium.Map(
+                location=[avg_lat, avg_lon],
+                zoom_start=zoom_level,
+                tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+                attr="CartoDB Dark Matter"
+            )
 
-            for idx, r in enumerate(records):
+            for r in records:
                 elev_display = f"{r['elevation']}m" if r["elevation"] else "3,800m (Est.)"
                 popup_html = f"""
                 <div style="font-family: sans-serif; width: 230px; color: #111;">
@@ -231,10 +256,9 @@ else:
                     <b>Elevation:</b> {elev_display}<br>
                     <b>Date:</b> {r['date']}<br>
                     <b>Source:</b> {r['basis']}<br>
-                    <b>Zone:</b> {r['locality']}
+                    <b>Country:</b> {r['country']}
                 </div>
                 """
-                # 바깥쪽 레이더 파동 원
                 folium.CircleMarker(
                     location=[r["lat"], r["lon"]],
                     radius=16,
@@ -245,7 +269,6 @@ else:
                     fill_opacity=0.15,
                 ).add_to(m)
 
-                # 중심 클릭 마커
                 folium.CircleMarker(
                     location=[r["lat"], r["lon"]],
                     radius=6,
@@ -279,7 +302,6 @@ else:
             )
 
             st.write("")
-            # 다운로드용 현장 요약 리포트 생성
             export_text = (
                 f"=== ECO-PULSE: PHOTOGRAPHER FIELD BRIEFING ===\n"
                 f"Target Species : {params['species']}\n"
@@ -299,7 +321,6 @@ else:
                 use_container_width=True
             )
 
-        # 하단: 실시간 관측 로그 피드 테이블
         st.divider()
         st.subheader("📡 Live Sighting Log Feed (GBIF Open API)")
         st.dataframe(
@@ -311,6 +332,7 @@ else:
                 "elevation": "Elevation (m)",
                 "date": "Observed Date",
                 "basis": "Verification Source",
+                "country": "Country",
                 "locality": "Habitat / Locality"
             },
             use_container_width=True,
